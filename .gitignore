@@ -1,0 +1,34 @@
+# Environments & Secrets
+.venv/
+.env
+.env.*
+!.env.example
+
+# Runtime & Logs
+logs/*
+!logs/.gitkeep
+
+# Local Data Storage
+minio-data/
+
+# Python / uv caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Great Expectations (generated context, recreated by scripts)
+gx-project/gx/
+
+# IDE / OS files
+.DS_Store
+.vscode/
+.idea/
+
+# Airflow local artifacts (if any)
+airflow.cfg
+webserver_config.py
+
+# Airflow plugins (unused in this project; auto-created by Docker)
+plugins/

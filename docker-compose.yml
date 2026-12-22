@@ -1,0 +1,255 @@
+x-airflow-common: &airflow-common
+  image: apache/airflow:3.0.6
+  build:
+    context: .
+    dockerfile: ./docker/airflow/Dockerfile
+
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+      postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@airflow-postgres/${POSTGRES_DB:-airflow}
+
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-api-server:8080/execution/'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_API_AUTH_JWT_SECRET}
+    PIPELINE_CONFIG_PATH: /opt/airflow/config/pipeline_config.yml
+    PYTHONPATH: /opt/airflow/dags:/opt/airflow/config:/opt/airflow/plugins
+
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+    - ${AIRFLOW_PROJ_DIR:-.}/gx-project/gx:/opt/airflow/gx
+    - /usr/lib/python3/dist-packages/socks.py:/home/airflow/.local/lib/python3.12/site-packages/socks.py:ro
+    - /var/run/docker.sock:/var/run/docker.sock
+
+  user: "${AIRFLOW_UID:-50000}:0"
+
+  group_add:
+    - "${DOCKER_GID}"
+
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+
+x-spark-common: &spark-common
+  image: my-spark:4.1.3
+  build:
+    context: .
+    dockerfile: ./docker/spark/Dockerfile
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+
+    # args:
+    #   HTTP_PROXY: http://host.docker.internal:20171
+    #   HTTPS_PROXY: http://host.docker.internal:20171
+    #   http_proxy: http://host.docker.internal:20171
+    #   https_proxy: http://host.docker.internal:20171
+
+  user: "${SPARK_UID:-185}:0"
+  volumes:
+    - ${SPARK_PROJ_DIR:-.}/config:/opt/spark/work-dir/config
+    - ${SPARK_PROJ_DIR:-.}/spark-jobs:/opt/spark/work-dir/spark_jobs
+    - ${SPARK_PROJ_DIR:-.}/gx-project/gx:/opt/spark/work-dir/gx
+
+services:
+  # ============================================================
+  # CORE: Postgres (Airflow Metadata) + Minio 
+  # ============================================================
+  minio:
+    container_name: minio
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: always
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - ./minio-data:/data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/minio/health/ready" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    command: server /data --console-address ":9001"
+    profiles:
+      - core
+
+  airflow-postgres:
+    container_name: airflow-postgres
+    image: postgres:13
+    restart: always
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+      POSTGRES_DB: ${POSTGRES_DB:-airflow}
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-U", "${POSTGRES_USER:-airflow}" ]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    profiles:
+      - core
+
+  # ============================================================
+  # ORCHESTRATION: Airflow
+  # ============================================================
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    restart: always
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD", "curl", "--fail", "http://localhost:8974/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    command: scheduler
+    profiles:
+      - orchestration
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: airflow-dag-processor
+    restart: always
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - |
+          python -c "
+          from airflow.jobs.dag_processor_job_runner import DagProcessorJobRunner
+          job = DagProcessorJobRunner.most_recent_job()
+          exit(0 if job and job.is_alive() else 1)
+          "
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    command: dag-processor
+    profiles:
+      - orchestration
+
+  airflow-api-server:
+    <<: *airflow-common
+    container_name: airflow-api-server
+    restart: always
+    ports:
+      - "8080:8080"
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    command: api-server
+    profiles:
+      - orchestration
+
+  # ============================================================
+  # PROCESSING: Spark
+  # ============================================================
+  spark-client:
+    <<: *spark-common
+    container_name: spark-client
+    restart: always
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_healthy
+    environment:
+      SPARK_MASTER: spark://spark-master:7077
+      PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/spark/bin
+      PIPELINE_CONFIG_PATH: /opt/airflow/config/pipeline_config.yml
+      MINIO_ADMIN_USER: ${NYC_USER}
+      MINIO_ADMIN_PASS: ${NYC_PASSWORD}
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -c 'echo ok' || exit 1" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    command:
+      - /bin/bash
+    hostname: spark-client
+    profiles:
+      - transformation
+    stdin_open: true
+    tty: true
+
+  spark-master:
+    <<: *spark-common
+    container_name: spark-master
+    restart: always
+    ports:
+      - "7077:7077"
+      - "8082:8080"
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8080' || exit 1" ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8080
+    hostname: spark-master
+    profiles:
+      - transformation
+
+  spark-worker:
+    <<: *spark-common
+    container_name: spark-worker
+    restart: always
+    ports:
+      - "8083:8081"
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+      MINIO_ADMIN_USER: ${NYC_USER}
+      MINIO_ADMIN_PASS: ${NYC_PASSWORD}
+    networks:
+      - nyc-active-mobility-data-platform
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8081' || exit 1" ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    hostname: spark-worker
+    profiles:
+      - transformation
+
+volumes:
+  postgres-db-volume:
+
+networks:
+  nyc-active-mobility-data-platform:
+    name: nyc-active-mobility-data-platform
+    driver: bridge

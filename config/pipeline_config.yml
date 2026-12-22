@@ -1,0 +1,77 @@
+# pipeline_config.yml
+# Central configuration for the nyc-active-mobility-data-platform.
+# All operators, Spark jobs, and GX checkpoints read from here.
+# Change thresholds here — not in code.
+
+# ─── Object Storage ───────────────────────────────────────────────────────────
+storage:
+  endpoint: "http://minio:9000"
+  conn_id: "minio_s3"
+
+  buckets:
+    bronze: "bronze"
+    silver: "silver"
+    gold: "gold"
+    staging: "staging"
+    quarantine: "quarantine"
+
+  datasets:
+    sensors: "bicycle_pedestrian_sensors"
+    counts: "bicycle_pedestrian_counts"
+
+# ─── Data Source ──────────────────────────────────────────────────────────────
+source:
+  soda_app_token: "t8lFOMi8Mqpaw4PtKyZK4OkT6"  # optional Socrata application token
+  request_timeout: [5, 30]
+
+  sensor:
+    dataset_id: "6up2-gnw8"
+    url: "https://data.cityofnewyork.us/resource/6up2-gnw8.json"
+    page_size: 1000
+
+  counts:
+    dataset_id: "ct66-47at"
+    url: "https://data.cityofnewyork.us/resource/ct66-47at.json"
+    page_size: 2000
+    historical_start_date: "2026-12-17"
+    lookback_days: 3
+    event_timezone: "America/New_York"
+    
+# ─── Data Quality ─────────────────────────────────────────────────────────────
+gx:
+  context_root:
+    airflow: "/opt/airflow/gx"
+    spark: "/opt/spark/work-dir/gx"
+
+# ─── Bronze Layer ─────────────────────────────────────────────────────────────
+bronze:
+  sensor_quality:
+    required_columns:
+      - id
+      - name
+      - lat
+      - lon
+      - firstdata
+      - lastdata
+      - granularity
+      - travelmodes
+      - directional
+      - hastimestampeddata
+      - hasweather
+      - domain_name
+      - counters_id
+      - counters_serial
+      - counters_installationdate
+      - counters_detachmentdate
+
+  counts_quality:
+    required_columns:
+      - sensor_id
+      - travelmode
+      - direction
+      - flowid
+      - flowname
+      - timestamp
+      - granularity
+      - counts
+      - status
