@@ -106,6 +106,7 @@ from airflow.exceptions import AirflowFailException
 
 from airflow.sdk import dag, task, get_current_context
 from airflow.timetables.interval import CronDataIntervalTimetable
+from botocore.exceptions import ClientError
 
 from utils.config import load_config
 from utils.snapshot import (
@@ -196,6 +197,9 @@ def bicycle_pedestrian_counts():
         configured start date, while an incremental load looks
         back from the latest committed watermark.
 
+        An already committed snapshot is treated as a no-op,
+        making repeated executions of the same snapshot idempotent.
+
         This task only plans the extraction. It does not fetch
         data or advance the committed watermark.
         """
@@ -221,6 +225,123 @@ def bicycle_pedestrian_counts():
         )
 
         s3 = get_s3_client()
+
+        bronze_bucket = CFG["storage"]["buckets"]["bronze"]
+        bronze_dataset = CFG["storage"]["datasets"]["counts"]
+        bronze_prefix = f"{bronze_dataset}/ingestion_date={snapshot_date}/ingestion_id={snapshot_id}/"
+
+        current_manifest_key = f"{bronze_prefix}_quality_job/manifest.json"
+
+        try:
+            response = s3.get_object(
+                Bucket=bronze_bucket,
+                Key=current_manifest_key,
+            )
+
+        except ClientError as exc:
+
+            error_code = exc.response.get("Error", {}).get("Code")
+
+            if error_code not in {"NoSuchKey", "404", "NotFound"}:
+                raise AirflowFailException(
+                    "Failed to check the current snapshot manifest: "
+                    f"s3://{bronze_bucket}/{current_manifest_key}. "
+                    f"Error: {exc!r}"
+                ) from exc
+
+            # current_manifest is not used yet in this branch and whole DAG instead no-op is returned,
+            # but we define it for clarity and symmetry with the else branch.
+            current_manifest = None
+
+        else:
+
+            try:
+                current_manifest = json.loads(response["Body"].read())
+
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise AirflowFailException(
+                    "The current snapshot manifest contains invalid JSON: "
+                    f"s3://{bronze_bucket}/{current_manifest_key}"
+                ) from exc
+
+            if not isinstance(current_manifest, dict):
+                raise AirflowFailException(
+                    "The current snapshot manifest must contain a JSON object."
+                )
+
+            expected_identity = {
+                "publication_status": "committed",
+                "dataset_id": dataset_id,
+                "snapshot_id": snapshot_id,
+                "snapshot_date": snapshot_date,
+                "ingestion_id": snapshot_id,
+            }
+
+            for field, expected_value in expected_identity.items():
+
+                actual_value = current_manifest.get(field)
+
+                if actual_value != expected_value:
+                    raise AirflowFailException(
+                        "The current snapshot manifest has an invalid identity "
+                        f"or publication status. Field={field}, "
+                        f"expected={expected_value!r}, actual={actual_value!r}"
+                    )
+
+            watermark_after = current_manifest.get("watermark_after")
+            watermark_before = current_manifest.get("watermark_before")
+
+            if not isinstance(watermark_after, str) or not watermark_after:
+                raise AirflowFailException(
+                    "The committed snapshot manifest has no valid watermark_after."
+                )
+
+            try:
+                committed_watermark_after = parse_aware_datetime(
+                    watermark_after,
+                    timezone=event_timezone,
+                )
+
+                if watermark_before:
+                    parse_aware_datetime(
+                        watermark_before,
+                        timezone=event_timezone,
+                    )
+
+            except (ValueError, TypeError) as exc:
+                raise AirflowFailException(
+                    "The committed snapshot manifest contains invalid watermark metadata."
+                ) from exc
+
+            if committed_watermark_after != interval_end:
+                raise AirflowFailException(
+                    "The committed snapshot watermark does not match the current "
+                    "Airflow data interval."
+                )
+
+            logger.info(
+                "Snapshot %s has already been committed. "
+                "Skipping extraction, validation, and publication.",
+                snapshot_id,
+            )
+
+            return {
+                "snapshot_id": snapshot_id,
+                "snapshot_date": snapshot_date,
+                "dataset_id": dataset_id,
+                "is_initial_load": not bool(watermark_before),
+                "is_noop": True,
+                "watermark_before": watermark_before or "",
+                "watermark_after": watermark_after,
+                "window_start": interval_end.to_iso8601_string(),
+                "window_end": interval_end.to_iso8601_string(),
+                "lookback_days": 0,
+                "event_timezone": event_timezone,
+                "daily_intervals": [],
+                "total_intervals": 0,
+                "event_dates": [],
+                "previous_manifest_key": current_manifest_key,
+            }
 
         latest_manifest = get_latest_committed_manifest(
             s3=s3,
