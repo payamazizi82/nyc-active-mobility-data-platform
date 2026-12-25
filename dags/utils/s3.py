@@ -69,6 +69,16 @@ def put_json(s3, key: str, payload: dict[str, Any]) -> None:
     )
 
 
+def read_json(s3, bucket: str, key: str) -> dict[str, Any]:
+    """
+    Read a JSON object from S3 and return it as a dictionary.
+
+    Fetches the specified object from the given bucket and parses its
+    contents as JSON.
+    """
+    return json.loads(get_s3_bytes(s3, bucket, key).decode("utf-8"))
+
+
 def dataframe_to_parquet_bytes(
     df: pd.DataFrame, return_buffer: bool = False
 ) -> bytes | tuple[io.BytesIO, bytes]:
