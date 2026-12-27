@@ -605,6 +605,7 @@ def bicycle_pedestrian_counts():
 
                     params = {
                         "$where": where_clause,
+                        "$select": "*, :id",
                         "$order": ":id ASC",
                         "$limit": page_size,
                         "$offset": offset,
