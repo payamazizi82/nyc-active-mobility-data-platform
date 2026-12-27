@@ -66,6 +66,7 @@ bronze:
 
   counts_quality:
     required_columns:
+      - :id
       - sensor_id
       - travelmode
       - direction
