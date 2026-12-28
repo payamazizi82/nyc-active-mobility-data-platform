@@ -510,25 +510,36 @@ def bicycle_pedestrian_counts():
         staging objects rather than creating duplicate paths.
         """
 
+        staging_bucket = "staging"
+        dataset_id = extraction_plan["dataset_id"]
+        snapshot_id = extraction_plan["snapshot_id"]
+        snapshot_date = extraction_plan["snapshot_date"]
+
+        staging_prefix = (
+            "bronze/"
+            "bicycle_pedestrian_counts/"
+            f"ingestion_date={snapshot_date}/"
+            f"ingestion_id={snapshot_id}/"
+        )
+
         if extraction_plan["is_noop"]:
             logger.info("Extraction plan is a no-op. No data will be extracted.")
 
             return {
-                "snapshot_id": extraction_plan["snapshot_id"],
-                "dataset_id": extraction_plan["dataset_id"],
+                "snapshot_id": snapshot_id,
+                "snapshot_date": snapshot_date,
+                "dataset_id": dataset_id,
                 "is_noop": True,
                 "watermark_before": extraction_plan["watermark_before"],
                 "watermark_after": extraction_plan["watermark_after"],
+                "staging_bucket": staging_bucket,
+                "staging_prefix": staging_prefix,
                 "total_rows": 0,
                 "total_files": 0,
                 "daily_results": [],
             }
 
         counts_config = CFG["source"]["counts"]
-
-        dataset_id = extraction_plan["dataset_id"]
-        snapshot_id = extraction_plan["snapshot_id"]
-        snapshot_date = extraction_plan["snapshot_date"]
 
         source_url = counts_config["url"]
 
@@ -549,15 +560,6 @@ def bicycle_pedestrian_counts():
             raise AirflowFailException(
                 "A non-empty extraction plan must contain daily intervals."
             )
-
-        bucket = "staging"
-
-        staging_prefix = (
-            "bronze/"
-            "bicycle_pedestrian_counts/"
-            f"ingestion_date={snapshot_date}/"
-            f"ingestion_id={snapshot_id}/"
-        )
 
         s3 = get_s3_client()
 
@@ -675,7 +677,7 @@ def bicycle_pedestrian_counts():
 
                     s3.upload_fileobj(
                         Fileobj=parquet_buffer,
-                        Bucket=bucket,
+                        Bucket=staging_bucket,
                         Key=object_key,
                         ExtraArgs={
                             "ContentType": "application/vnd.apache.parquet",
@@ -769,7 +771,7 @@ def bicycle_pedestrian_counts():
             "total_rows": total_rows,
             "total_files": total_files,
             "total_bytes": total_bytes,
-            "staging_bucket": bucket,
+            "staging_bucket": staging_bucket,
             "staging_prefix": staging_prefix,
             "daily_results": daily_results,
         }
@@ -798,11 +800,27 @@ def bicycle_pedestrian_counts():
         and event dates for the publication task.
         """
 
-        if extraction_result.get("is_noop"):
+        snapshot_id = extraction_result["snapshot_id"]
+        snapshot_date = extraction_result["snapshot_date"]
+        dataset_id = extraction_result["dataset_id"]
+        staging_bucket = extraction_result["staging_bucket"]
+        staging_prefix = extraction_result["staging_prefix"]
+
+        # The leading underscore marks the folder as metadata so every Spark
+        # / Hadoop dataset reader (this app included) skips it.
+        quality_prefix = f"{staging_prefix}_quality_job/"
+        params_key = f"{quality_prefix}params.json"
+        report_key = f"{quality_prefix}report.json"
+        params_uri = f"s3a://{staging_bucket}/{params_key}"
+        report_uri = f"s3a://{staging_bucket}/{report_key}"
+
+        if extraction_result["is_noop"]:
             logger.info("Extraction was a no-op. Skipping GX validation.")
             return {
                 "skipped": True,
-                "snapshot_id": extraction_result["snapshot_id"],
+                "snapshot_id": snapshot_id,
+                "snapshot_date": snapshot_date,
+                "report_uri": report_uri,
             }
 
         daily_results = extraction_result.get("daily_results") or []
@@ -811,11 +829,6 @@ def bicycle_pedestrian_counts():
                 "Extraction result has no daily_results; cannot build a GX job."
             )
 
-        snapshot_id = extraction_result["snapshot_id"]
-        snapshot_date = extraction_result["snapshot_date"]
-        dataset_id = extraction_result["dataset_id"]
-        staging_bucket = extraction_result["staging_bucket"]
-        staging_prefix = extraction_result["staging_prefix"]
         event_dates = [day["event_date"] for day in daily_results]
 
         logger.info(
@@ -841,14 +854,6 @@ def bicycle_pedestrian_counts():
             digest.update(sha.encode("utf-8"))
         staged_data_sha256 = digest.hexdigest()
         logger.info("staged_data_sha256=%s", staged_data_sha256)
-
-        # The leading underscore marks the folder as metadata so every Spark
-        # / Hadoop dataset reader (this app included) skips it.
-        quality_prefix = f"{staging_prefix}_quality_job/"
-        params_key = f"{quality_prefix}params.json"
-        report_key = f"{quality_prefix}report.json"
-        params_uri = f"s3a://{staging_bucket}/{params_key}"
-        report_uri = f"s3a://{staging_bucket}/{report_key}"
 
         job_params = {
             "snapshot_id": snapshot_id,
@@ -939,6 +944,7 @@ def bicycle_pedestrian_counts():
         return {
             "skipped": False,
             "snapshot_id": snapshot_id,
+            "snapshot_date": snapshot_date,
             "params_uri": params_uri,
             "report_uri": report_uri,
             "staged_data_sha256": staged_data_sha256,
@@ -949,7 +955,7 @@ def bicycle_pedestrian_counts():
     def publish_snapshot(
         extraction_result: dict[str, Any],
         gx_result: dict[str, Any],
-    ) -> dict[str, Any]:
+    ):
         """
         Verify the GX quality report and publish an accepted snapshot
         to the Bronze layer.
@@ -963,6 +969,14 @@ def bicycle_pedestrian_counts():
         metadata and watermark used by subsequent runs.
         """
 
+        bronze_bucket = CFG["storage"]["buckets"]["bronze"]
+        bronze_dataset = CFG["storage"]["datasets"]["counts"]
+
+        report_uri = gx_result["report_uri"]
+        snapshot_id = extraction_result["snapshot_id"]
+        snapshot_date = extraction_result["snapshot_date"]
+        dataset_id = extraction_result["dataset_id"]
+
         if extraction_result.get("is_noop") or gx_result.get("skipped"):
             logger.info("Extraction/GX was a no-op. Skipping publish.")
             return {
@@ -970,7 +984,6 @@ def bicycle_pedestrian_counts():
                 "snapshot_id": extraction_result["snapshot_id"],
             }
 
-        report_uri = gx_result["report_uri"]
         _, _, remainder = report_uri.partition("s3a://")
         report_bucket, _, report_key = remainder.partition("/")
 
@@ -998,15 +1011,8 @@ def bicycle_pedestrian_counts():
                 f"report {report_uri}. Refusing to publish."
             )
 
-        snapshot_id = extraction_result["snapshot_id"]
-        snapshot_date = extraction_result["snapshot_date"]
-        dataset_id = extraction_result["dataset_id"]
-
         staging_bucket = extraction_result["staging_bucket"]
         staging_prefix = extraction_result["staging_prefix"]
-
-        bronze_bucket = CFG["storage"]["buckets"]["bronze"]
-        bronze_dataset = CFG["storage"]["datasets"]["counts"]
 
         bronze_prefix = (
             f"{bronze_dataset}/"
