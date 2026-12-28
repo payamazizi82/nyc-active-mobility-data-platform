@@ -104,7 +104,7 @@ from boto3.s3.transfer import TransferConfig
 
 from airflow.exceptions import AirflowFailException
 
-from airflow.sdk import dag, task, get_current_context
+from airflow.sdk import Asset, Metadata, dag, task, get_current_context
 from airflow.timetables.interval import CronDataIntervalTimetable
 from botocore.exceptions import ClientError
 
@@ -124,6 +124,8 @@ logger = logging.getLogger(__name__)
 
 COUNTS_CONFIG = CFG["source"]["counts"]
 TIMEZONE = COUNTS_CONFIG.get("event_timezone", "America/New_York")
+
+COUNTS_BRONZE_ASSET = Asset("bronze_counts_published")
 
 
 @dag(
@@ -951,7 +953,7 @@ def bicycle_pedestrian_counts():
             "event_dates": event_dates,
         }
 
-    @task(execution_timeout=timedelta(hours=1))
+    @task(execution_timeout=timedelta(hours=1), outlets=[COUNTS_BRONZE_ASSET])
     def publish_snapshot(
         extraction_result: dict[str, Any],
         gx_result: dict[str, Any],
@@ -979,10 +981,18 @@ def bicycle_pedestrian_counts():
 
         if extraction_result.get("is_noop") or gx_result.get("skipped"):
             logger.info("Extraction/GX was a no-op. Skipping publish.")
-            return {
-                "skipped": True,
-                "snapshot_id": extraction_result["snapshot_id"],
-            }
+            yield Metadata(
+                COUNTS_BRONZE_ASSET,
+                extra={
+                    "published": False,
+                    "skipped": True,
+                    "is_noop": True,
+                    "snapshot_id": snapshot_id,
+                    "snapshot_date": snapshot_date,
+                    "report_uri": report_uri,
+                },
+            )
+            return
 
         _, _, remainder = report_uri.partition("s3a://")
         report_bucket, _, report_key = remainder.partition("/")
@@ -1142,18 +1152,17 @@ def bicycle_pedestrian_counts():
         manifest_uri = f"s3://{bronze_bucket}/{manifest_key}"
         logger.info("Manifest committed: %s", manifest_uri)
 
-        return {
-            "skipped": False,
-            "snapshot_id": snapshot_id,
-            "published": True,
-            "overall_disposition": overall_disposition,
-            "promoted_object_count": len(promoted_objects),
-            "quarantine_references": quarantine_references,
-            "manifest_bucket": bronze_bucket,
-            "manifest_key": manifest_key,
-            "manifest_uri": manifest_uri,
-            "watermark_after": watermark_after,
-        }
+        yield Metadata(
+            COUNTS_BRONZE_ASSET,
+            extra={
+                "published": True,
+                "skipped": False,
+                "is_noop": False,
+                "snapshot_id": snapshot_id,
+                "snapshot_date": snapshot_date,
+                "report_uri": report_uri,
+            },
+        )
 
     identity = check_api()
 
