@@ -97,7 +97,7 @@ import great_expectations as gx
 import pandas as pd
 import pendulum
 
-from airflow.sdk import dag, task, get_current_context, task_group
+from airflow.sdk import Asset, dag, task, get_current_context, task_group
 
 from utils.http import make_http_session
 from utils.s3 import (
@@ -121,6 +121,8 @@ logger = logging.getLogger(__name__)
 
 COUNTS_CONFIG = CFG["source"]["counts"]
 TIMEZONE = COUNTS_CONFIG.get("event_timezone", "America/New_York")
+
+SENSOR_BRONZE_ASSET = Asset("bronze_sensor_published")
 
 
 @dag(
@@ -212,6 +214,7 @@ def bicycle_pedestrian_sensors():
                     CFG["source"]["sensor"]["url"],
                     params={
                         "$limit": CFG["source"]["sensor"]["page_size"],
+                        "$select": "*, :id",
                         "$offset": offset,
                         "$order": "id ASC, counters_id ASC",
                     },
@@ -901,7 +904,7 @@ def bicycle_pedestrian_sensors():
             "quality_disposition": quality_disposition,
         }
 
-    @task
+    @task(outlets=[SENSOR_BRONZE_ASSET])
     def publish_snapshot(changes: dict[str, Any]) -> dict[str, Any]:
         """
         Publish the original raw snapshot and its associated artifacts.

@@ -47,6 +47,7 @@ gx:
 bronze:
   sensor_quality:
     required_columns:
+      - :id
       - id
       - name
       - lat
