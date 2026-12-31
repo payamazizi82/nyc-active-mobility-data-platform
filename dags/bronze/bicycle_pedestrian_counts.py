@@ -819,7 +819,7 @@ def bicycle_pedestrian_counts():
         if extraction_result["is_noop"]:
             logger.info("Extraction was a no-op. Skipping GX validation.")
             return {
-                "skipped": True,
+                "is_noop": True,
                 "snapshot_id": snapshot_id,
                 "snapshot_date": snapshot_date,
                 "report_uri": report_uri,
@@ -944,7 +944,7 @@ def bicycle_pedestrian_counts():
         logger.info("Spark GX job completed successfully. Report: %s", report_uri)
 
         return {
-            "skipped": False,
+            "is_noop": False,
             "snapshot_id": snapshot_id,
             "snapshot_date": snapshot_date,
             "params_uri": params_uri,
@@ -979,13 +979,12 @@ def bicycle_pedestrian_counts():
         snapshot_date = extraction_result["snapshot_date"]
         dataset_id = extraction_result["dataset_id"]
 
-        if extraction_result.get("is_noop") or gx_result.get("skipped"):
+        if extraction_result["is_noop"] or gx_result["is_noop"]:
             logger.info("Extraction/GX was a no-op. Skipping publish.")
             yield Metadata(
                 COUNTS_BRONZE_ASSET,
                 extra={
                     "published": False,
-                    "skipped": True,
                     "is_noop": True,
                     "snapshot_id": snapshot_id,
                     "snapshot_date": snapshot_date,
@@ -1156,7 +1155,6 @@ def bicycle_pedestrian_counts():
             COUNTS_BRONZE_ASSET,
             extra={
                 "published": True,
-                "skipped": False,
                 "is_noop": False,
                 "snapshot_id": snapshot_id,
                 "snapshot_date": snapshot_date,
