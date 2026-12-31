@@ -200,6 +200,61 @@ def bicycle_pedestrian_sensors():
         s3 = get_s3_client()
 
         snapshot_id = identity["snapshot_id"]
+        dataset_id = CFG["source"]["sensor"]["dataset_id"]
+
+        manifest_bucket, manifest_key = object_key(
+            layer="bronze",
+            dataset="sensors",
+            snapshot_id=snapshot_id,
+            file_name="manifest",
+            file_format="json",
+        )
+
+        try:
+            manifest_bytes = get_s3_bytes(s3, manifest_bucket, manifest_key)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") not in {
+                "404",
+                "NoSuchKey",
+                "NotFound",
+            }:
+                raise AirflowFailException(
+                    "Failed to check the current snapshot manifest: "
+                    f"s3://{manifest_bucket}/{manifest_key}. "
+                    f"Error: {exc!r}"
+                )
+
+        else:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+            if not isinstance(manifest, dict):
+                raise ValueError("Manifest is not a JSON object.")
+
+            if manifest.get("dataset_id") != dataset_id:
+                raise ValueError(
+                    f"Manifest dataset_id mismatch: expected {dataset_id}, "
+                    f"found {manifest.get('dataset_id')}"
+                )
+
+            if manifest.get("snapshot_id") != snapshot_id:
+                raise ValueError(
+                    f"Manifest snapshot_id mismatch: expected {snapshot_id}, "
+                    f"found {manifest.get('snapshot_id')}"
+                )
+
+            logger.info(
+                "Snapshot %s has already been committed. "
+                "Skipping extraction, validation, and publication.",
+                snapshot_id,
+            )
+
+            return {
+                "snapshot_id": snapshot_id,
+                "dataset_id": dataset_id,
+                "is_noop": True,
+                "skipped": True,
+            }
+
         staging_bucket, sensor_data_staging_key = object_key(
             layer="bronze", dataset="sensors", snapshot_id=snapshot_id, staging=True
         )
@@ -283,6 +338,8 @@ def bicycle_pedestrian_sensors():
             "columns": list(df.columns),
             "staged_data_sha256": parquet_bytes_checksum,
             "extracted_at": pendulum.now(TIMEZONE).to_iso8601_string(),
+            "is_noop": False,
+            "skipped": False,
         }
 
     @task_group
@@ -302,9 +359,14 @@ def bicycle_pedestrian_sensors():
             The original staged Parquet remains untouched.
             """
 
+            snapshot_id = extraction["snapshot_id"]
+
+            if extraction["is_noop"] or extraction["skipped"]:
+                return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+
             staging_bucket = extraction["staging_bucket"]
             sensor_data_staging_key = extraction["sensor_data_staging_key"]
-            snapshot_id = extraction["snapshot_id"]
+
             staged_data_sha256 = extraction["staged_data_sha256"]
 
             s3 = get_s3_client()
@@ -456,6 +518,8 @@ def bicycle_pedestrian_sensors():
                 "failed_expectations": failed_expectations,
                 "quality_report_sha256": quality_report_checksum,
                 "quality_report_key": quality_report_staging_key,
+                "is_noop": False,
+                "skipped": False,
             }
 
         @task
@@ -473,6 +537,11 @@ def bicycle_pedestrian_sensors():
             the task fails rather than publishing unquarantined bad data.
             """
 
+            snapshot_id = extraction["snapshot_id"]
+
+            if extraction["is_noop"] or extraction["skipped"]:
+                return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+
             output = {
                 **extraction,
                 "disposition": None,
@@ -485,7 +554,6 @@ def bicycle_pedestrian_sensors():
                 "quarantined_data_sha256": None,
             }
 
-            snapshot_id = extraction["snapshot_id"]
             failed = extraction["failed_expectations"]
             staging_bucket = extraction["staging_bucket"]
             sensor_data_staging_key = extraction["sensor_data_staging_key"]
@@ -688,6 +756,8 @@ def bicycle_pedestrian_sensors():
                 "quarantined_row_count": len(quarantined),
                 "quarantine_rule_ids": sorted({r for rules in reasons_per_row.values() for r in rules}), # fmt: skip
                 "quarantined_data_sha256": parquet_quarantined_checksum,
+                "is_noop": False,
+                "skipped": False,
             }
 
         return route_snapshot(validate_snapshot(extraction))
@@ -702,9 +772,13 @@ def bicycle_pedestrian_sensors():
         removed or modified during change detection.
         """
 
+        snapshot_id = extraction["snapshot_id"]
+
+        if extraction["is_noop"] or extraction["skipped"]:
+            return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+
         s3 = get_s3_client()
 
-        snapshot_id = extraction["snapshot_id"]
         staging_bucket = extraction["staging_bucket"]
         sensor_data_staging_key = extraction["sensor_data_staging_key"]
 
@@ -902,6 +976,8 @@ def bicycle_pedestrian_sensors():
             "change_report_staging_key": change_report_staging_key,
             "change_report_sha256": change_report_checksum,
             "quality_disposition": quality_disposition,
+            "is_noop": False,
+            "skipped": False,
         }
 
     @task(outlets=[SENSOR_BRONZE_ASSET])
@@ -918,6 +994,10 @@ def bicycle_pedestrian_sensors():
         s3 = get_s3_client()
 
         snapshot_id = changes["snapshot_id"]
+
+        if changes["is_noop"] or changes["skipped"]:
+            return {"snapshot_id": snapshot_id, "is_noop": True, "skipped": True}
+
         dataset_id = CFG["source"]["sensor"]["dataset_id"]
 
         staging_bucket = changes["staging_bucket"]
@@ -1263,6 +1343,8 @@ def bicycle_pedestrian_sensors():
         return {
             "snapshot_id": snapshot_id,
             "committed": True,
+            "is_noop": False,
+            "skipped": False,
             "bronze_bucket": bronze_bucket,
             "bronze_snapshot_key": bronze_snapshot_key,
             "bronze_snapshot_sha256": staged_data_checksum,
