@@ -97,7 +97,7 @@ import great_expectations as gx
 import pandas as pd
 import pendulum
 
-from airflow.sdk import Asset, dag, task, get_current_context, task_group
+from airflow.sdk import Metadata, Asset, dag, task, get_current_context, task_group
 
 from utils.http import make_http_session
 from utils.s3 import (
@@ -200,6 +200,7 @@ def bicycle_pedestrian_sensors():
         s3 = get_s3_client()
 
         snapshot_id = identity["snapshot_id"]
+        snapshot_date = identity["snapshot_date"]
         dataset_id = CFG["source"]["sensor"]["dataset_id"]
 
         manifest_bucket, manifest_key = object_key(
@@ -249,8 +250,9 @@ def bicycle_pedestrian_sensors():
             )
 
             return {
+                "snapshot_date": snapshot_date,
+                "manifest_key": f"s3a://{manifest_bucket}/{manifest_key}",
                 "snapshot_id": snapshot_id,
-                "dataset_id": dataset_id,
                 "is_noop": True,
                 "skipped": True,
             }
@@ -362,7 +364,7 @@ def bicycle_pedestrian_sensors():
             snapshot_id = extraction["snapshot_id"]
 
             if extraction["is_noop"] or extraction["skipped"]:
-                return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+                return {**extraction}
 
             staging_bucket = extraction["staging_bucket"]
             sensor_data_staging_key = extraction["sensor_data_staging_key"]
@@ -540,7 +542,7 @@ def bicycle_pedestrian_sensors():
             snapshot_id = extraction["snapshot_id"]
 
             if extraction["is_noop"] or extraction["skipped"]:
-                return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+                return {**extraction}
 
             output = {
                 **extraction,
@@ -775,7 +777,7 @@ def bicycle_pedestrian_sensors():
         snapshot_id = extraction["snapshot_id"]
 
         if extraction["is_noop"] or extraction["skipped"]:
-            return {"snapshot_id": snapshot_id, "skipped": True, "is_noop": True}
+            return {**extraction}
 
         s3 = get_s3_client()
 
@@ -981,7 +983,7 @@ def bicycle_pedestrian_sensors():
         }
 
     @task(outlets=[SENSOR_BRONZE_ASSET])
-    def publish_snapshot(changes: dict[str, Any]) -> dict[str, Any]:
+    def publish_snapshot(changes: dict[str, Any]):
         """
         Publish the original raw snapshot and its associated artifacts.
 
@@ -996,7 +998,12 @@ def bicycle_pedestrian_sensors():
         snapshot_id = changes["snapshot_id"]
 
         if changes["is_noop"] or changes["skipped"]:
-            return {"snapshot_id": snapshot_id, "is_noop": True, "skipped": True}
+            logger.info("Changes was a no-op. Skipping publish.")
+            yield Metadata(
+                SENSOR_BRONZE_ASSET,
+                extra={**changes},
+            )
+            return
 
         dataset_id = CFG["source"]["sensor"]["dataset_id"]
 
@@ -1340,28 +1347,16 @@ def bicycle_pedestrian_sensors():
                 snapshot_id,
             )
 
-        return {
-            "snapshot_id": snapshot_id,
-            "committed": True,
-            "is_noop": False,
-            "skipped": False,
-            "bronze_bucket": bronze_bucket,
-            "bronze_snapshot_key": bronze_snapshot_key,
-            "bronze_snapshot_sha256": staged_data_checksum,
-            "quality_report_bucket": bronze_quality_bucket,
-            "quality_report_key": bronze_quality_key,
-            "change_report_bucket": bronze_change_bucket,
-            "change_report_key": bronze_change_key,
-            "manifest_bucket": manifest_bucket,
-            "manifest_key": manifest_key,
-            "manifest_sha256": manifest_checksum,
-            "quarantine": quarantine_reference,
-            "added_count": changes["added_count"],
-            "updated_count": changes["updated_count"],
-            "removed_count": changes["removed_count"],
-            "unchanged_count": changes["unchanged_count"],
-            "quality_disposition": changes["quality_disposition"],
-        }
+        yield Metadata(
+            SENSOR_BRONZE_ASSET,
+            extra={
+                "snapshot_date": changes["snapshot_date"],
+                "snapshot_id": snapshot_id,
+                "manifest_key": f"s3a://{manifest_bucket}/{manifest_key}",
+                "is_noop": True,
+                "skipped": True,
+            },
+        )
 
     api_check = check_api()
 
